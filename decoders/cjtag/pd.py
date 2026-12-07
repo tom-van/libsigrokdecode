@@ -53,7 +53,7 @@ St = SrdStrEnum.from_str('St', s)
 jtag_states = [s.value for s in St]
 
 s = 'EC SPARE TPDEL TPREV TPST RDYC DLYC SCNFMT CP OAC'.split()
-s = ['CJTAG_' + x for x in s] + ['LEV2', 'CP1', 'CP2', 'CHK' ]
+s = ['CJTAG_' + x for x in s] + ['LEV2', 'CP1', 'CP2', 'CHK', 'SPA_CPA' ]
 CtrlSt = SrdStrEnum.from_list('CtrlSt', s)
 control_states = [s.value for s in CtrlSt]
 
@@ -137,12 +137,14 @@ class Decoder(srd.Decoder):
         self.control_level = 0
         self.cp = {}
         self.cp_num = 0
-        self.chk_cnt = 0
-        self.oscan_delay = 0
+        self.chk_bits = []
 
     def start(self):
         self.out_python = self.register(srd.OUTPUT_PYTHON)
         self.out_ann = self.register(srd.OUTPUT_ANN)
+
+    def putsm(self, data):
+        self.put(self.ss_state, self.es_item, self.out_ann, data)
 
     def putx(self, data):
         self.put(self.ss_item, self.es_item, self.out_ann, data)
@@ -239,12 +241,13 @@ class Decoder(srd.Decoder):
         if self.first:
             # Save the start sample and item for later (no output yet).
             self.ss_item = self.samplenum
+            self.ss_state = self.samplenum
             self.first = False
         else:
             # Output the saved item (from the last CLK edge to the current).
             self.es_item = self.samplenum
             # Output the old state (from last rising TCK edge to current one).
-            self.putx([jtag_states.index(self.oldstate.value), [self.oldstate.value]])
+            self.putsm([jtag_states.index(self.oldstate.value), [self.oldstate.value]])
             self.putp(['NEW STATE', self.state.value])
 
             self.putx([cjtag_state_idx0 + cjtag_states.index(self.oldcjtagstate.value),
@@ -327,34 +330,55 @@ class Decoder(srd.Decoder):
 
             self.ss_bitstring = self.samplenum
 
+        if self.state.value == 'RUN-TEST/IDLE' and self.ctrlstate != CtrlSt.CHK:
+            self.ctrlstate = CtrlSt.LEV2 if self.control_level == 2 else None
+
         if self.oldstate.value == 'UPDATE-DR':
             if self.control_level == 2:
                 if self.cp_num == 2:
                     self.cp_num = 0
-                    if self.cp[1] == 3 and self.cp[2] >= 8:
-                        self.oscan_delay = 2
-                        self.chk_cnt = 3
-                        self.ctrlstate = CtrlSt.CHK
                     if self.cjtagstate != CSt.FOUR_WIRE:
-                        self.chk_cnt = 4
+                        self.ctrlstate = CtrlSt.SPA_CPA
+                    if self.cp[1] == 3 and self.cp[2] >= 8:
+                        self.chk_bits = []
                         self.ctrlstate = CtrlSt.CHK
-
-        if self.state.value == 'RUN-TEST/IDLE' and self.chk_cnt == 0:
-            self.ctrlstate = CtrlSt.LEV2 if self.control_level == 2 else None
 
         if self.state.value == 'SELECT-IR':
             self.control_level = 0;
             self.ctrlstate = None
 
-        if self.oscan_delay:
-            self.oscan_delay-= 1
-            if self.oscan_delay == 0:
-                self.cjtagstate = CSt.OSCAN2 if self.cp[2] == 10 else CSt.OSCAN1
-                self.oscan1cycle = 0
-                self.state = St.TEST_LOGIC_RESET
-                self.ctrlstate = CtrlSt.LEV2
-
         self.ss_item = self.samplenum
+        self.ss_state = self.samplenum
+
+    def handle_spa_to_cpa(self):
+        self.es_item = self.samplenum
+        self.putx([cjtag_state_idx0 + cjtag_states.index(self.oldcjtagstate.value),
+                    [self.oldcjtagstate.value]])
+        if not self.oldctrlstate is None:
+            self.putx([control_state_idx0 + control_states.index(self.oldctrlstate.value),
+                    [self.oldctrlstate.value]])
+        self.ss_item = self.samplenum
+        self.chk_bits = []
+        self.ctrlstate = CtrlSt.CHK
+
+    def handle_chk_pkt(self, tmsc):
+        self.chk_bits.insert(0, tmsc)
+        if len(self.chk_bits) >= 4 and self.chk_bits[1] == 0 and self.chk_bits[2] == 0:
+            self.oscan1cycle = 0
+            self.es_item = self.samplenum
+            if not self.oldctrlstate is None:
+                self.putx([control_state_idx0 + control_states.index(self.oldctrlstate.value),
+                        [self.oldctrlstate.value]])
+            self.ss_item = self.samplenum
+            if self.control_level == 2:
+                self.ctrlstate = CtrlSt.LEV2
+                if self.cp[1] == 3:
+                    if self.cp[2] < 8:
+                        self.cjtagstate = CSt.FOUR_WIRE
+                    elif self.cp[2] == 9:
+                        self.cjtagstate = CSt.OSCAN1
+                    elif self.cp[2] == 10:
+                        self.cjtagstate = CSt.OSCAN2
 
     def handle_tmsc_edge(self):
         self.escape_edges += 1
@@ -380,8 +404,8 @@ class Decoder(srd.Decoder):
             tckc, tmsc = self.wait({0: 'r'})
             self.handle_tapc_state()
 
-            if self.chk_cnt > 0:
-                self.chk_cnt -= 1
+            if self.ctrlstate == CtrlSt.CHK:
+                self.handle_chk_pkt(tmsc)
             elif self.cjtagstate == CSt.OSCAN1 or (self.cjtagstate == CSt.OSCAN2 and self.state.value.startswith('SHIFT-')):
                 if self.oscan1cycle == 0: # nTDI
                     tdi = 1 if (tmsc == 0) else 0
@@ -391,10 +415,16 @@ class Decoder(srd.Decoder):
                     self.oscan1cycle = 2
                 elif self.oscan1cycle == 2: # TDO
                     tdo = tmsc
-                    self.handle_rising_tckc_edge(tdi, tdo, tckc, tms)
+                    if self.ctrlstate == CtrlSt.SPA_CPA:
+                        self.handle_spa_to_cpa()
+                    else:
+                        self.handle_rising_tckc_edge(tdi, tdo, tckc, tms)
                     self.oscan1cycle = 0
             else:
-                self.handle_rising_tckc_edge(None, None, tckc, tmsc)
+                if self.ctrlstate == CtrlSt.SPA_CPA:
+                    self.handle_spa_to_cpa()
+                else:
+                    self.handle_rising_tckc_edge(None, None, tckc, tmsc)
 
             while (tckc == 1):
                 tckc, tmsc_n = self.wait([{0: 'f'}, {1: 'e'}])
