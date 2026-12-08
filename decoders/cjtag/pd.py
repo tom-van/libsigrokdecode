@@ -52,7 +52,7 @@ St = SrdStrEnum.from_str('St', s)
 
 jtag_states = [s.value for s in St]
 
-s = 'EC SPARE TPDEL TPREV TPST RDYC DLYC SCNFMT CP OAC'.split()
+s = 'EC SPARE TPDEL TPREV TPST RDYC DLYC SCNFMT OAC'.split()
 s = ['CJTAG_' + x for x in s] + ['LEV2', 'CP1', 'CP2', 'CHK', 'SPA_CPA' ]
 CtrlSt = SrdStrEnum.from_list('CtrlSt', s)
 control_states = [s.value for s in CtrlSt]
@@ -121,6 +121,8 @@ class Decoder(srd.Decoder):
         self.oaclen = 0
         self.oldtms = 0
         self.oacp = 0
+        self.oac = []
+        self.scnfmt = []
         self.oscan1cycle = 0
         self.oldstate = None
         self.oldoldstate = None
@@ -137,6 +139,7 @@ class Decoder(srd.Decoder):
         self.control_level = 0
         self.cp = {}
         self.cp_num = 0
+        self.pending_cp_num = 0
         self.chk_bits = []
 
     def start(self):
@@ -163,36 +166,39 @@ class Decoder(srd.Decoder):
         self.oldstate = self.state
 
         if not self.ctrlstate is None and self.ctrlstate.value.startswith('CJTAG_'):
+            if self.oacp == 0:
+                self.oac = []
+                self.scnfmt = []
+
             self.oacp += 1
-            if self.oacp > 4 and self.oaclen == 12:
+            if self.oacp <= 4:
+                self.oac.insert(0, tms)
+            elif self.oacp <= 8:
                 self.ctrlstate = CtrlSt.CJTAG_EC
 
             if self.oacp == 8 and tms == 0:
-                self.oaclen = 36
-            if self.oacp > 8 and self.oaclen == 36:
-                self.ctrlstate = CtrlSt.CJTAG_SPARE
-            if self.oacp > 13 and self.oaclen == 36:
-                self.ctrlstate = CtrlSt.CJTAG_TPDEL
-            if self.oacp > 16 and self.oaclen == 36:
-                self.ctrlstate = CtrlSt.CJTAG_TPREV
-            if self.oacp > 18 and self.oaclen == 36:
-                self.ctrlstate = CtrlSt.CJTAG_TPST
-            if self.oacp > 23 and self.oaclen == 36:
-                self.ctrlstate = CtrlSt.CJTAG_RDYC
-            if self.oacp > 25 and self.oaclen == 36:
-                self.ctrlstate = CtrlSt.CJTAG_DLYC
-            if self.oacp > 27 and self.oaclen == 36:
-                self.ctrlstate = CtrlSt.CJTAG_SCNFMT
-
-            if self.oacp > 8 and self.oaclen == 12:
-                self.ctrlstate = CtrlSt.CJTAG_CP
-            if self.oacp > 32 and self.oaclen == 36:
-                self.ctrlstate = CtrlSt.CJTAG_CP
+                self.oaclen = 32
+            if self.oaclen == 32:
+                if self.oacp <= 13:
+                    self.ctrlstate = CtrlSt.CJTAG_SPARE
+                elif self.oacp <= 16:
+                    self.ctrlstate = CtrlSt.CJTAG_TPDEL
+                elif self.oacp <= 18:
+                    self.ctrlstate = CtrlSt.CJTAG_TPREV
+                elif self.oacp <= 23:
+                    self.ctrlstate = CtrlSt.CJTAG_TPST
+                elif self.oacp <= 25:
+                    self.ctrlstate = CtrlSt.CJTAG_RDYC
+                elif self.oacp <= 27:
+                    self.ctrlstate = CtrlSt.CJTAG_DLYC
+                else:
+                    self.ctrlstate = CtrlSt.CJTAG_SCNFMT
+                    self.scnfmt.insert(0, tms)
 
             if self.oacp > self.oaclen:
-                self.cjtagstate = CSt.OSCAN1
-                self.oscan1cycle = 1
-                self.state = St.TEST_LOGIC_RESET
+                self.chk_bits = [tms]
+                self.ctrlstate = CtrlSt.CHK
+
             return
 
         # Intro "tree"
@@ -266,7 +272,7 @@ class Decoder(srd.Decoder):
                 self.ss_bitstring = self.samplenum
                 self.first_bit = False
                 if self.control_level == 2:
-                    if self.oldstate.value == 'SHIFT-DR' or self.oldstate.value == 'EXIT1-DR':
+                    if self.oldstate == St.SHIFT_DR or self.oldstate == St.EXIT1_DR:
                         self.cp_num += 1
                         if self.cp_num == 1:
                             self.ctrlstate = CtrlSt.CP1
@@ -292,7 +298,7 @@ class Decoder(srd.Decoder):
         if self.state.value.startswith('UPDATE-'):
 
             nbits = len(self.bits_tdi)
-            if self.state.value == 'UPDATE-DR':
+            if self.state == St.UPDATE_DR:
                 if self.control_level == 0:
                     if nbits == 0:
                         self.zbs_count += 1
@@ -330,12 +336,13 @@ class Decoder(srd.Decoder):
 
             self.ss_bitstring = self.samplenum
 
-        if self.state.value == 'RUN-TEST/IDLE' and self.ctrlstate != CtrlSt.CHK:
-            self.ctrlstate = CtrlSt.LEV2 if self.control_level == 2 else None
+#        if self.state == St.RUN_TEST_IDLE and self.ctrlstate != CtrlSt.CHK and self.ctrlstate != CtrlSt.CJTAG_OAC:
+#            self.ctrlstate = CtrlSt.LEV2 if self.control_level == 2 else None
 
-        if self.oldstate.value == 'UPDATE-DR':
+        if self.oldstate == St.UPDATE_DR:
             if self.control_level == 2:
                 if self.cp_num == 2:
+                    self.pending_cp_num = self.cp_num
                     self.cp_num = 0
                     if self.cjtagstate != CSt.FOUR_WIRE:
                         self.ctrlstate = CtrlSt.SPA_CPA
@@ -343,7 +350,7 @@ class Decoder(srd.Decoder):
                         self.chk_bits = []
                         self.ctrlstate = CtrlSt.CHK
 
-        if self.state.value == 'SELECT-IR':
+        if self.oldstate == St.SELECT_IR_SCAN and self.control_level > 0:
             self.control_level = 0;
             self.ctrlstate = None
 
@@ -372,13 +379,37 @@ class Decoder(srd.Decoder):
             self.ss_item = self.samplenum
             if self.control_level == 2:
                 self.ctrlstate = CtrlSt.LEV2
-                if self.cp[1] == 3:
-                    if self.cp[2] < 8:
-                        self.cjtagstate = CSt.FOUR_WIRE
-                    elif self.cp[2] == 9:
+                if self.pending_cp_num == 2:
+                    self.pending_cp_num = 0
+                    if self.cp[1] == 0 and self.cp[2]: # exit control level
+                        self.control_level = 0
+                        self.ctrlstate = None
+                    elif self.cp[1] == 3: # STFMT
+                        if self.cp[2] < 8:
+                            self.cjtagstate = CSt.FOUR_WIRE
+                        elif self.cp[2] == 9:
+                            self.cjtagstate = CSt.OSCAN1
+                        elif self.cp[2] == 10:
+                            self.cjtagstate = CSt.OSCAN2
+            elif len(self.oac):
+                if len(self.scnfmt):
+                    b = ''.join(map(str, self.scnfmt))
+                    fmt = int('0b0' + b, 2)
+                    if fmt == 9:
                         self.cjtagstate = CSt.OSCAN1
-                    elif self.cp[2] == 10:
+                    elif fmt == 10:
                         self.cjtagstate = CSt.OSCAN2
+                    self.scnfmt = []
+                else:
+                    b = ''.join(map(str, self.oac))
+                    oac = int('0b0' + b, 2)
+                    if oac == 0xc:
+                        self.cjtagstate = CSt.OSCAN1
+                self.oac = []
+                self.ctrlstate = None
+            else:
+                self.ctrlstate = None
+
 
     def handle_tmsc_edge(self):
         self.escape_edges += 1
@@ -389,10 +420,11 @@ class Decoder(srd.Decoder):
 
         if self.escape_edges >= 8:
             self.cjtagstate = CSt.FOUR_WIRE
-        if self.escape_edges == 6:
+            self.state = St.TEST_LOGIC_RESET
+        if self.escape_edges >= 5 and self.escape_edges <= 7:
             self.ctrlstate = CtrlSt.CJTAG_OAC
             self.oacp = 0
-            self.oaclen = 12
+            self.oaclen = 8
 
         self.escape_edges = 0
 
